@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AiAnalysisBrief,
@@ -16,18 +18,44 @@ import type {
 } from './types.ts';
 import { SYNTHETIC_ADSTOCK, SYNTHETIC_SHAPE } from './math/sampleData.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = path.resolve(MODULE_DIR, '..');
+
+function resolveWritableDataDir(): string {
+  const candidates = [
+    process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : null,
+    path.join(APP_ROOT, 'data'),
+    path.join(os.tmpdir(), 'mixcast-mmm-data'),
+  ].filter((d): d is string => Boolean(d));
+
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const probe = path.join(dir, `.write-test-${process.pid}`);
+      fs.writeFileSync(probe, 'ok');
+      fs.unlinkSync(probe);
+      return dir;
+    } catch {
+      // Try next writable directory
+    }
+  }
+
+  return os.tmpdir();
 }
 
+const DATA_DIR = resolveWritableDataDir();
 const DB_PATH = path.join(DATA_DIR, 'mmm_studio.db');
 const db = new DatabaseSync(DB_PATH);
 
-// Enable WAL and foreign keys
+// Enable WAL when supported (falls back to DELETE journal mode on filesystems without shared-memory support)
+try {
+  db.exec('PRAGMA journal_mode = WAL;');
+} catch {
+  db.exec('PRAGMA journal_mode = DELETE;');
+}
 db.exec(`
-  PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
 
   CREATE TABLE IF NOT EXISTS datasets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
